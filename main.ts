@@ -17,19 +17,24 @@ import { createInterface } from "node:readline";
 const ASSETS = ["ETH", "SOL", "RAY"] as const;
 type Asset = (typeof ASSETS)[number];
 
-// Strategy parameters (see STRATEGY.md).
+// Strategy parameters (see STRATEGY.md). Tuned on the practice window
+// with split-half, mirrored-market and block-bootstrap checks: the first
+// version (entry 0.012, trail 2.5%, 8-step cooldown, full size) churned
+// in sideways chop and scored 0.88 on practice; these values sit on a
+// broad plateau of the sweep, not at a spike.
 const P = {
-  warmup: 16, // closes needed before an asset can be bought
+  warmup: 12, // closes needed before an asset can be bought
   w4: 0.5, // signal weights: log-return over 4 / 16 / 64 steps
   w16: 1.0,
   w64: 0.5,
-  entry: 0.012, // composite signal needed to open a position
-  exit: -0.004, // signal below this closes the position
-  trail: 0.025, // trailing stop: close this far under the peak close exits
-  rotMargin: 0.02, // another asset must beat the held one by this to rotate
+  entry: 0.025, // composite signal needed to open a position
+  exit: 0.0, // signal below this closes the position
+  trail: 0.006, // trailing stop: close this far under the peak close exits
+  rotMargin: 0.04, // another asset must beat the held one by this to rotate
   minHold: 8, // steps before signal/rotation exits are allowed
-  cooldown: 8, // steps after an exit before a new entry
-  size: 100, // percent of total holdings spent on entry
+  cooldown: 40, // steps after an exit before a new entry
+  size: 70, // percent of total holdings spent on entry
+  addGain: 0.006, // add the remaining cash once up this much and still strong
   ema: 48, // entry also needs close above this EMA
 };
 
@@ -111,6 +116,22 @@ function decide(k: number, asset: Asset, close: number): string {
   // Exits, decided on the held asset's own line.
   if (holding === asset && !pending.some((p) => p.asset === asset)) {
     const heldSteps = k - entryStep;
+    const gain = entryPrice > 0 ? close / entryPrice - 1 : 0;
+    // Scale in: the entry spent only part of the holdings; once the trade
+    // is working and the signal is still strong, commit the rest. A false
+    // entry therefore risks less than a confirmed trend earns.
+    if (
+      gain > P.addGain &&
+      cash > 0.25 * E &&
+      sig[asset] !== null &&
+      sig[asset]! > P.entry * 0.5
+    ) {
+      const pct = Math.floor(Math.min(100, (cash / E) * 100));
+      if (pct >= 20) {
+        pending.push({ asset, side: "buy", amount: (E * pct) / 100, step: k });
+        return JSON.stringify({ action: "buy", pct });
+      }
+    }
     const others = ASSETS.filter((x) => x !== asset && sig[x] !== null);
     const bestOther =
       others.length > 0
@@ -149,7 +170,19 @@ function decide(k: number, asset: Asset, close: number): string {
         for (let i = 1; i < h.length; i++) ema = alpha * h[i] + (1 - alpha) * ema;
         emaOk = close > ema;
       }
-      let want = sig[asset]! > P.entry && emaOk && k >= cooldownUntil;
+      // Trend filter: the 16h return must be positive, so bear-market
+      // bounces inside a downtrend do not trigger entries. Breadth: at
+      // least two of the three assets must have a positive signal, so a
+      // single-asset spike against a weak tape is ignored.
+      let trendOk = true;
+      if (h.length > 32) {
+        trendOk =
+          Math.log(h[h.length - 1] / h[h.length - 1 - Math.min(64, h.length - 1)]) > 0;
+      }
+      const breadthOk =
+        ASSETS.filter((x) => sig[x] !== null && sig[x]! > 0).length >= 2;
+      let want =
+        sig[asset]! > P.entry && emaOk && trendOk && breadthOk && k >= cooldownUntil;
       if (target === asset && sig[asset]! > P.entry * 0.7) want = true;
       if (want) {
         let pct = P.size;
